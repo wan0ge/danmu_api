@@ -9,7 +9,8 @@ import assert from 'node:assert';
 import {
   httpPatch, httpPut, httpDelete, jsonResponse, xmlResponse, binResponse, buildQueryString,
   sortedQueryString, updateQueryString, getPathname, toLogSourceName, runWithHttpCache,
-  getPageTitle, httpGetWithStreamCheck, sourceLogContext, httpCacheContext,
+  getPageTitle, httpGetWithStreamCheck, sourceLogContext, httpCacheContext, httpGet,
+  decodeGbkBytes, decodeResponseBytes,
 } from '../../utils/http-util.js';
 import { mockJsonResponse, withMockFetch } from '../helpers/context.js';
 
@@ -176,4 +177,88 @@ test('http-util httpGetWithStreamCheck 流式读取、嗅探回调与错误处�
     () => httpGetWithStreamCheck('http://example.com/e'),
   );
   assert.strictEqual(serverError, null, '非 2xx 由内部捕获并返回 null（调用方以 null 表示本次无数据）');
+});
+
+// ============================================================================
+// GBK 响应解码：TextDecoder 不可用时回退到内置解码表
+// ============================================================================
+
+// sohu videolist 响应片段（GBK 字节），解码后应为可解析 JSON 且中文标题正确
+const SOHU_GBK_BYTES = new Uint8Array([
+  0x7B, 0x22, 0x61, 0x6C, 0x62, 0x75, 0x6D, 0x4E, 0x61, 0x6D, 0x65, 0x22, 0x3A, 0x22, // {"albumName":"
+  0xC2, 0xE5, 0xBB, 0xF9, 0xB5, 0xDA, 0xD2, 0xBB, 0xBC, 0xBE, // 洛基第一季
+  0xA3, 0xA8, 0x4C, 0x6F, 0x6B, 0x69, 0x20, 0x53, 0x65, 0x61, 0x73, 0x6F, 0x6E, 0x20, 0x31, 0xA3, 0xA9, 0x22, 0x7D, // （Loki Season 1）"}
+]);
+const SOHU_GBK_TEXT = '{"albumName":"洛基第一季（Loki Season 1）"}';
+
+// 模拟 small-icu 构建的 Node：gbk 系编码在构造 TextDecoder 时抛 RangeError（OpenWrt 等嵌入式环境）
+async function withSmallIcuTextDecoder(run) {
+  const NativeTextDecoder = globalThis.TextDecoder;
+  globalThis.TextDecoder = class extends NativeTextDecoder {
+    constructor(label = 'utf-8', options) {
+      if (/^(gbk|gb2312|big5)$/i.test(String(label).trim())) {
+        throw new RangeError(`The "${String(label).trim()}" encoding is not supported`);
+      }
+      super(label, options);
+    }
+  };
+  try { return await run(); } finally { globalThis.TextDecoder = NativeTextDecoder; }
+}
+
+test('http-util decodeGbkBytes 按 WHATWG gbk 规则解码双字节序列并处理边界', () => {
+  assert.strictEqual(decodeGbkBytes(SOHU_GBK_BYTES), SOHU_GBK_TEXT, 'sohu videolist 片段解码为正确中文');
+  assert.strictEqual(decodeGbkBytes(new Uint8Array([])), '', '空输入返回空串');
+  assert.strictEqual(decodeGbkBytes(new Uint8Array([0x7B, 0x22, 0x61, 0x22, 0x3A, 0x31, 0x7D])), '{"a":1}', 'ASCII 直通');
+  assert.strictEqual(decodeGbkBytes(new Uint8Array([0x80])), '\u20AC', '单字节 0x80 为欧元符号');
+  assert.strictEqual(decodeGbkBytes(new Uint8Array([0xA2, 0xE3])), '\u20AC', 'A2E3 按 WHATWG 映射为欧元符号（与浏览器一致）');
+  assert.strictEqual(decodeGbkBytes(new Uint8Array([0xD6, 0xD0])), '\u4E2D', 'GB2312 一级汉字正常解码');
+  assert.strictEqual(decodeGbkBytes(new Uint8Array([0xA3, 0xA4])), '\uFFE5', 'GB2312 符号区全角字符正常解码');
+  assert.strictEqual(decodeGbkBytes(new Uint8Array([0x95, 0x4B])), '\u6601', 'GBK 扩展区（GB2312 之外）码位正常解码');
+  assert.strictEqual(decodeGbkBytes(new Uint8Array([0x81, 0x40])), '\u4E02', 'trail 下界 0x40 可解码');
+  assert.strictEqual(decodeGbkBytes(new Uint8Array([0xFE, 0xFE])), '\uE4C5', 'lead 与 trail 上界 0xFE 可解码');
+  assert.strictEqual(decodeGbkBytes(new Uint8Array([0x81, 0x7F, 0x41])), '\uFFFD\u007FA', '0x7F 列无映射输出 U+FFFD 且后续字节按 ASCII 处理');
+  assert.strictEqual(decodeGbkBytes(new Uint8Array([0xC4, 0x41])), '腁', 'trail 为 0x41（合法下界）时按双字节解码');
+  assert.strictEqual(decodeGbkBytes(new Uint8Array([0xC4, 0x3F, 0x41])), '�?A', 'trail 小于 0x40 时输出 U+FFFD 并将该字节回退为 ASCII');
+  assert.strictEqual(decodeGbkBytes(new Uint8Array([0xC4, 0xFF])), '��', 'trail 大于 0xFE 时输出 U+FFFD 且该字节作 lead 仍非法');
+  assert.strictEqual(decodeGbkBytes(new Uint8Array([0xC4])), '�', '末尾孤儿 lead 字节输出 U+FFFD');
+  assert.strictEqual(decodeGbkBytes(new Uint8Array([0xFF, 0x41])), '\uFFFDA', 'lead 0xFF 非法输出 U+FFFD 且不吞掉下一字节');
+  assert.strictEqual(decodeGbkBytes(new Uint8Array([0xC4, 0xE3])), '\u4F60', '末尾完整双字节正常解码');
+});
+
+test('http-util decodeResponseBytes 在 TextDecoder 可用时优先使用原生解码', () => {
+  assert.strictEqual(decodeResponseBytes(SOHU_GBK_BYTES, 'gbk'), SOHU_GBK_TEXT, 'full-icu 下 TextDecoder(gbk) 直接解码');
+  assert.strictEqual(decodeResponseBytes(SOHU_GBK_BYTES, 'gb2312'), SOHU_GBK_TEXT, 'gb2312 作为 GBK 子集由同一解码器处理');
+  assert.strictEqual(decodeResponseBytes(new Uint8Array([0xE4, 0xB8, 0xAD]), 'utf-8'), '\u4E2D', 'utf-8 不受影响');
+});
+
+test('http-util decodeResponseBytes 在 TextDecoder 不支持 gbk 时回退到内置解码表', async () => {
+  await withSmallIcuTextDecoder(() => {
+    assert.strictEqual(decodeResponseBytes(SOHU_GBK_BYTES, 'gbk'), SOHU_GBK_TEXT, 'small-icu 下回退解码结果与原生一致');
+    assert.strictEqual(decodeResponseBytes(SOHU_GBK_BYTES, 'gb2312'), SOHU_GBK_TEXT, 'gb2312 同样回退');
+    assert.strictEqual(decodeResponseBytes(SOHU_GBK_BYTES, 'GBK'), SOHU_GBK_TEXT, '编码名大小写不敏感');
+    assert.strictEqual(decodeResponseBytes(new Uint8Array([0xE4, 0xB8, 0xAD]), 'utf-8'), '\u4E2D', 'utf-8 仍由 TextDecoder 处理');
+    assert.throws(() => decodeResponseBytes(new Uint8Array([0xA4, 0x40]), 'big5'),
+      { name: 'RangeError', message: /big5/ }, 'big5 不在回退范围，错误原样抛出');
+  });
+});
+
+test('http-util httpGet 的 encoding 选项在 small-icu 下仍能解码 GBK JSON', async (t) => {
+  // Node < 20.19 走 node-fetch 动态导入，withMockFetch 拦截不到，该路径由真实网络用例覆盖
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  if (major < 20 || (major === 20 && minor < 19)) { t.skip('node-fetch 路径不走 globalThis.fetch'); return; }
+
+  const json = { albumName: '\u6D1B\u57FA\u7B2C\u4E00\u5B63', videos: [{ vid: 9245908, video_name: '\u6D1B\u57FA\u7B2C\u4E00\u5B63\u7B2C1\u96C6' }] };
+  const gbkBytes = Buffer.concat([
+    Buffer.from('{"albumName":"'), Buffer.from([0xC2, 0xE5, 0xBB, 0xF9, 0xB5, 0xDA, 0xD2, 0xBB, 0xBC, 0xBE]),
+    Buffer.from('","videos":[{"vid":9245908,"video_name":"'),
+    Buffer.from([0xC2, 0xE5, 0xBB, 0xF9, 0xB5, 0xDA, 0xD2, 0xBB, 0xBC, 0xBE, 0xB5, 0xDA, 0x31, 0xBC, 0xAF]),
+    Buffer.from('"}]}'),
+  ]);
+  await withSmallIcuTextDecoder(() => withMockFetch(
+    async () => new Response(gbkBytes, { status: 200, headers: { 'content-type': 'application/json;charset=GBK' } }),
+    async () => {
+      const response = await httpGet('https://pl.hd.sohu.com/videolist?playlistid=9896421', { encoding: 'gbk' });
+      assert.deepStrictEqual(response.data, json, 'GBK 响应经回退解码后解析为正确对象');
+    },
+  ));
 });

@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import https from 'node:https';
 import http from 'node:http';
 import { extractPageTitle } from './http-shared.js';
+import { GBK_TABLE_BASE64, GBK_TRAIL_COUNT } from './gbk-table.js';
 export { toLogSourceName, jsonResponse, xmlResponse, binResponse, buildQueryString, sortedQueryString, updateQueryString, getPathname } from './http-shared.js';
 
 // 跨异步生命周期链路的日志上下文追踪器
@@ -49,6 +50,49 @@ function linkSignal(externalSignal, internalController) {
 const IS_NODE_RUNTIME = globalThis.__FORWARD_WIDGET__ !== true
   && typeof process !== 'undefined'
   && Boolean(process.versions?.node);
+
+// GBK 解码表在首次使用时解码一次；按 lead 字节切成 126 行，解码时直接按行索引。
+let gbkTableRows = null;
+function getGbkTableRows() {
+  if (!gbkTableRows) {
+    const bytes = Buffer.from(GBK_TABLE_BASE64, 'base64');
+    gbkTableRows = [];
+    for (let lead = 0x81; lead <= 0xFE; lead++) {
+      gbkTableRows.push(bytes.subarray((lead - 0x81) * GBK_TRAIL_COUNT * 2, (lead - 0x80) * GBK_TRAIL_COUNT * 2));
+    }
+  }
+  return gbkTableRows;
+}
+
+// 按 WHATWG gbk 解码器规则解码：ASCII 直通，0x80 为欧元符号，非法或无映射的字节对输出 U+FFFD。
+export function decodeGbkBytes(bytes) {
+  const rows = getGbkTableRows();
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    const lead = bytes[i];
+    if (lead < 0x80) { out += String.fromCharCode(lead); continue; }
+    if (lead === 0x80) { out += '\u20AC'; continue; }
+    const trail = bytes[i + 1];
+    if (lead > 0xFE || trail === undefined || trail < 0x40 || trail === 0x7F || trail > 0xFE) { out += '\uFFFD'; continue; }
+    i++;
+    const code = rows[lead - 0x81].readUInt16LE((trail - 0x40) * 2);
+    out += code ? String.fromCharCode(code) : '\uFFFD';
+  }
+  return out;
+}
+
+// 以指定编码解码响应字节；gbk/gb2312 在 TextDecoder 不可用（small-icu 构建的 Node）时回退到内置解码表。
+export function decodeResponseBytes(bytes, encoding) {
+  if (/^(gbk|gb2312)$/i.test(encoding)) {
+    try {
+      return new TextDecoder(encoding).decode(bytes);
+    } catch (error) {
+      if (error instanceof RangeError) return decodeGbkBytes(bytes);
+      throw error;
+    }
+  }
+  return new TextDecoder(encoding).decode(bytes);
+}
 
 // 旧版 Node（<20.19.0，自带 undici 解析响应头时丢弃 Set-Cookie）与 iOS 巨魔（无 WebAssembly、无原生 fetch）改用 node-fetch v3（其 Headers 正常暴露 Set-Cookie）；降级边界与 esm-shim 的 20.19.0 一致，Node >= 20.19.0 仍用原生 fetch。判定仅依赖静态环境、进程内恒定，故模块加载时算一次并缓存。
 function detectNodeFetchDowngrade() {
@@ -217,7 +261,7 @@ export async function httpGet(url, options = {}) {
             const contentType = response.headers.get('content-type') || '';
             encoding = /charset\s*=\s*(gbk|gb2312|big5)/i.exec(contentType)?.[1] || 'utf-8';
           }
-          data = new TextDecoder(encoding).decode(bytes);
+          data = decodeResponseBytes(bytes, encoding);
         } else {
           data = await response.text();
         }
